@@ -23,11 +23,23 @@ def model_eos_token_ids(path, tokenizer_eos_id):
 
 
 class TransformersEngine(EngineAdapter):
-    """Single-request inference; replay uses the committed prefix, never free generation."""
-    def __init__(self, path, device='auto', layers=None, tamper=False):
+    """Single-request inference; replay uses the committed prefix, never free generation.
+
+    score_kind is the evidence kind this engine's Steps carry. 'raw-logits'
+    (default) is the full-evidence transformers executor. 'logprobs' is the
+    auditor replay for a logprobs-only executor (llama.cpp / vLLM HTTP
+    engine): the replay emits logprob top-k pairs (logprob = logit minus
+    logsumexp over the full vocabulary) and hooks no layers, so its Steps
+    match the executor's logprobs Steps (empty activation set, same
+    score_kind) and compare() does not fail 'layer mismatch' / score-kind.
+    """
+    def __init__(self, path, device='auto', layers=None, tamper=False, score_kind='raw-logits'):
         import torch
         import transformers
         from transformers import AutoTokenizer, AutoModelForCausalLM
+        if score_kind not in ('raw-logits', 'logprobs'):
+            raise ValueError('unsupported engine score kind: ' + score_kind)
+        self.score_kind = score_kind
         self.torch, self.tamper = torch, tamper
         self.requested_device = device
         self.device, self.device_reason = select_device(torch, device)
@@ -155,6 +167,13 @@ class TransformersEngine(EngineAdapter):
             top = torch.topk(logits, 16)
         self.check_contribution_memory()
         pairs = [(int(i), float(v)) for i, v in zip(top.indices.tolist(), top.values.tolist())]
+        if getattr(self, 'score_kind', 'raw-logits') == 'logprobs':
+            # logprob = logit - logsumexp(full logits). The full vocabulary
+            # is required: the top-16 alone cannot normalize. Greedy order
+            # is unchanged (logsumexp is a per-step constant), so generation
+            # is unaffected; only the emitted evidence kind changes.
+            logsumexp = torch.logsumexp(logits, dim=-1).item()
+            pairs = [(token, value - logsumexp) for token, value in pairs]
         activations = dict(self.hidden)
         return pairs, activations
 
@@ -175,7 +194,7 @@ class TransformersEngine(EngineAdapter):
             if self.tamper:
                 top[0] = (top[0][0], top[0][1] + 10.0)
             eos = token in self.eos_token_ids
-            step = Step(token, '' if eos else decoder.feed(token), top, activations)
+            step = Step(token, '' if eos else decoder.feed(token), top, activations, getattr(self, 'score_kind', 'raw-logits'))
             if eos:
                 tail = decoder.flush()
                 if held is not None:
@@ -204,7 +223,7 @@ class TransformersEngine(EngineAdapter):
             check_memory(self.memory_budget)
             top, activations = self._step(ids)
             check_memory(self.memory_budget)
-            result.append(Step(token, text, top, activations))
+            result.append(Step(token, text, top, activations, getattr(self, 'score_kind', 'raw-logits')))
             ids = torch.cat((ids, torch.tensor([[token]], device=self.device)), dim=1)
         return result
 
@@ -234,9 +253,12 @@ class TransformersEngine(EngineAdapter):
         for index in range(len(tokens)):
             top = torch.topk(logits[start + index], 16)
             pairs = [(int(i), float(v)) for i, v in zip(top.indices.tolist(), top.values.tolist())]
+            if getattr(self, 'score_kind', 'raw-logits') == 'logprobs':
+                logsumexp = torch.logsumexp(logits[start + index], dim=-1).item()
+                pairs = [(token, value - logsumexp) for token, value in pairs]
             token = pairs[0][0]
             text = '' if token in self.eos_token_ids else decoder.feed(token)
-            result.append(Step(token, text, pairs, {}))
+            result.append(Step(token, text, pairs, {}, getattr(self, 'score_kind', 'raw-logits')))
             if token in self.eos_token_ids:
                 break
         if result:
@@ -257,8 +279,11 @@ class TransformersEngine(EngineAdapter):
                 hook.remove()
 
     def capabilities(self):
+        # A logprobs-configured engine offers only top-k logprob evidence
+        # (the HTTP engines' level), not full raw-logit evidence.
+        evidence = ('topk-logprobs',) if getattr(self, 'score_kind', 'raw-logits') == 'logprobs' else ('full',)
         return EngineCapabilities('transformers', self.transformers_version,
-                                  self.device, 'bfloat16', ('full',), 'raw-logits',
+                                  self.device, 'bfloat16', evidence, getattr(self, 'score_kind', 'raw-logits'),
                                   16, True)
 
     def close(self):

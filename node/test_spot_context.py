@@ -9,14 +9,15 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ember_core import sign
 from ember_pb2 import ChainGenesis, PipelineExecutionReceipt, ShardForwardRequest, ShardForwardResponse
-from auditor.spot_context import ContextDerivationError
+from auditor.spot_context import ContextDerivationError, tokenizer_add_special_tokens
 from auditor.spot_worker import context_for
 from auditor.spot_pipeline import verify_pipeline_binding
 from auditor.spot_binding import BindingFailure
 from spotcheck import canonical, pipeline_commitment, pipeline_package
 
 
-def setup(tmp_path, metric='legacy-ranked-v1'):
+def setup(tmp_path, metric='legacy-ranked-v1', execution_profile_ver='llamacpp-test-v1',
+          genesis_policy=True, audit_policy=None):
     job = json.loads((Path(__file__).parent/'auditor/testdata/pipeline-record-v1.json').read_text())['job']
     request_id = 'ab'*32
     # Retain golden openings, but bind this synthetic request to the real hold-ID convention.
@@ -35,17 +36,27 @@ def setup(tmp_path, metric='legacy-ranked-v1'):
     openings = [canonical(v) for v in job['openings']]
     manifest = pipeline_commitment(request_id, 'tiny', job['invocations'], openings, 2)
     packages = [pipeline_package(manifest, i, job['invocations'].__getitem__, openings.__getitem__) for i in (1, 2)]
-    genesis = ChainGenesis(chain_id='model')
-    genesis.numeric_audit_policy.metric = metric
+    genesis = ChainGenesis(chain_id='model', execution_profile_ver=execution_profile_ver)
+    if genesis_policy:
+        genesis.numeric_audit_policy.metric = metric
     sign(genesis, Ed25519PrivateKey.generate())
     genesis_raw = genesis.SerializeToString()
     config = tmp_path/'profiles.json'
     config.write_text(json.dumps(dict(gateway_public='12'*32, profiles={'model':dict(
         profile_id='tiny', genesis=genesis_raw.hex(), tokenizer_version='pinned')})))
+    # A Gemma-shaped tokenizer: the server count has no BOS. add_special_tokens
+    # True prepends the BOS id 0 (what a real Gemma tokenizer does by default),
+    # False returns the prompt exactly as the llama.cpp server tokenized it.
+    calls = []
     def tokenize(prompt, **kwargs):
-        return NS(input_ids=[NS(tolist=lambda: [1, 2] if prompt == 'fixture' else [3, 2])])
+        calls.append(kwargs)
+        base = [1, 2] if prompt == 'fixture' else [3, 2]
+        if kwargs.get('add_special_tokens', True):
+            base = [0] + base
+        return NS(input_ids=[NS(tolist=lambda b=base: b)])
     agent = NS(genesis_bytes=genesis_raw, engine=NS(tokenizer=tokenize, tokenizer_version='pinned'),
         chain_args=NS(state_dir=str(tmp_path), spot_profile_config=str(config)))
+    agent.tokenizer_calls = calls
     frame = NS(request_id=request_id)
     hold = dict(id=request_id, model_id='model',
         receipt_ref=hashlib.sha256(b'ember/pipeline-receipt/v1\0' + raw).hexdigest(),
@@ -53,7 +64,10 @@ def setup(tmp_path, metric='legacy-ranked-v1'):
         spot_step_count=2, commitment_root=base64.b64encode(bytes.fromhex(manifest['commitment_root'])).decode(),
         spot=dict(request_id=request_id, step_set=[1], round='first', challenge_height=10, deadline=40)))
     def query(path):
-        return {'/state': dict(version=14), '/model/model':dict(signed_profile=base64.b64encode(genesis_raw).decode()),
+        model = dict(signed_profile=base64.b64encode(genesis_raw).decode())
+        if audit_policy is not None:
+            model['audit_policy'] = audit_policy
+        return {'/state': dict(version=14), '/model/model': model,
                 '/parameters':dict(audit_equality=dict(enabled=True, epsilon=1.0))}[path]
     return agent, frame, job, hold, query, packages
 
@@ -190,4 +204,51 @@ def test_unknown_metric_fails_closed(tmp_path):
     agent, frame, job, hold, query, _ = setup(tmp_path, metric='unknown-metric-v9')
     with pytest.raises(ContextDerivationError, match='unsupported registered metric'):
         context_for(agent, frame, hold, job, query)
+    assert not (tmp_path/'spot-context').exists()
+
+
+def test_tokenizer_add_special_tokens_flag():
+    # The flag is per the EXECUTOR's engine, never a bare global False.
+    assert tokenizer_add_special_tokens('llamacpp-gemma-4-31b-q4km-v1') is False
+    assert tokenizer_add_special_tokens('llamacpp-qwen2.5-1.5b-q4km-v1') is False
+    assert tokenizer_add_special_tokens('transformers-qwen2.5-1.5b-v1') is True
+    assert tokenizer_add_special_tokens('vllm-qwen2.5-1.5b-v1') is True
+    assert tokenizer_add_special_tokens('') is True
+    assert tokenizer_add_special_tokens(None) is True
+
+
+def test_gemma_backfill_metric_and_local_count_match_server(tmp_path):
+    # Gemma regression: the genesis carries NO numeric audit policy (published
+    # before one was required) and a llama.cpp execution profile (the server
+    # tokenizes with no BOS). The metric comes from the governor-backfilled
+    # audit_policy on the model record (AppVersion 17 set_audit_policy), and
+    # the local token count must equal the server/receipt count (2, no BOS).
+    # Before the fix this failed twice over: missing metric, then a BOS
+    # off-by-one (local 3 vs receipt 2).
+    policy = dict(metric='union-interval-v1', top_k=16, layers=['0', '29', '59'],
+                  calibration_ref='00' * 32,
+                  bands=[dict(producer_engine='llama.cpp/unknown|torch=', producer_device='remote',
+                              reference_engine='transformers/4.57.1|torch=2.5.1+cu124',
+                              reference_device='cuda', tolerance=0.05, mode='observe',
+                              segment_kind='')])
+    agent, frame, job, hold, query, _ = setup(
+        tmp_path, metric='union-interval-v1',
+        execution_profile_ver='llamacpp-gemma-4-31b-q4km-v1',
+        genesis_policy=False, audit_policy=policy)
+    context = context_for(agent, frame, hold, job, query)
+    assert context['metric'] == 'union-interval-v1'
+    assert context['request_tokens'] == [1, 2]
+    assert agent.tokenizer_calls and agent.tokenizer_calls[-1].get('add_special_tokens') is False
+
+
+def test_vllm_profile_bos_mismatch_fails_count(tmp_path):
+    # The same receipt (server count 2, no BOS) against a vLLM-shaped profile:
+    # the local tokenizer adds BOS, so the local count is 3 and the count
+    # check fails closed. This proves the flag actually moves the count —
+    # the BOS off-by-one is real and the check catches it.
+    agent, frame, job, hold, query, _ = setup(
+        tmp_path, execution_profile_ver='transformers-qwen2.5-1.5b-v1')
+    with pytest.raises(ContextDerivationError, match='request token count'):
+        context_for(agent, frame, hold, job, query)
+    assert agent.tokenizer_calls and agent.tokenizer_calls[-1].get('add_special_tokens') is True
     assert not (tmp_path/'spot-context').exists()

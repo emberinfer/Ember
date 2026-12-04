@@ -109,6 +109,29 @@ def resolve_scheme_hash(args, environ=None):
     return value
 
 
+def transformers_audit_config(genesis):
+    """Engine config for a transformers agent joining a profile.
+
+    The policy layers are the canonical audit layer set — except when the
+    profile's executor is logprobs-only (a llama.cpp or vLLM HTTP engine).
+    Such an executor emits no activations, so an auditor replaying it must
+    hook no layers (layers=()) and emit logprobs (score_kind='logprobs'):
+    any hooked layer makes compare() fail 'layer mismatch', and a raw-logits
+    replay fails the score-kind check. The policy layers are NOT discarded
+    — they remain the canonical audit layer set on the chain record — they
+    are simply not the replay's hook set here. Any other executor (a
+    transformers or pipeline one, or the legacy 'v1' transformers profile)
+    produces full evidence, so the policy layers stand.
+    """
+    config = {}
+    if genesis.HasField('numeric_audit_policy'):
+        config['layers'] = tuple(map(int, genesis.numeric_audit_policy.layers))
+    if (genesis.execution_profile_ver or '').startswith(('llamacpp', 'vllm')):
+        config['layers'] = ()
+        config['score_kind'] = 'logprobs'
+    return config
+
+
 def join(args):
     resolve_scheme_hash(args)
     peers = coordinators(args.coordinator, args.tls_fingerprint)
@@ -291,9 +314,16 @@ def _join_single(args, shared):
                         verify_local(artifact, root)
                     except FileNotFoundError:
                         fetch_sources(artifact, root, manifest.sources) if manifest.sources else fetch(artifact, root)
-                config = {}
-                if genesis.HasField('numeric_audit_policy'):
-                    config['layers'] = tuple(map(int, genesis.numeric_audit_policy.layers))
+                # A logprobs-only executor (llama.cpp / vLLM HTTP engine)
+                # emits no activations, so an auditor replaying it with a
+                # transformers engine must hook no layers and emit logprobs:
+                # any hooked layer makes compare() fail 'layer mismatch'
+                # (the executor's Steps carry an empty activation set), and
+                # a raw-logits replay fails the score-kind check. The policy
+                # layers stay the canonical audit layer set; they are not
+                # the replay's hook set here. A transformers (or pipeline)
+                # executor produces full evidence, so the policy layers stand.
+                config = transformers_audit_config(genesis)
                 agent.engine = load_engine('transformers', model_path=str(root), device=args.device,
                                            tamper=getattr(args, 'tamper', False), **config)
             elif args.engine == 'pipeline':

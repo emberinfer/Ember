@@ -17,6 +17,18 @@ class ContextDerivationError(ValueError):
     """Missing or inconsistent trusted context; no verdict may be signed."""
 
 
+def tokenizer_add_special_tokens(execution_profile_ver):
+    """Whether the executor's server adds BOS when tokenizing the prompt.
+
+    A llama.cpp server tokenizes the prompt as given (no BOS); a vLLM server
+    adds BOS. The auditor's local count must match the server's count, or
+    derive_context fails the token-count check by exactly one (BOS
+    off-by-one). The flag is per the EXECUTOR's engine (the profile's
+    execution profile), never a bare global add_special_tokens=False.
+    """
+    return 'llamacpp' not in (execution_profile_ver or '')
+
+
 def derive_context(agent, frame, job, hold, query):
     try:
         return _derive(agent, frame, job, hold, query)
@@ -47,6 +59,15 @@ def _derive(agent, frame, job, hold, query):
             or base64.b64decode(profile_b64, validate=True) != genesis_raw):
         raise ValueError('profile differs from finalized model')
     metric = genesis.numeric_audit_policy.metric
+    # A backfilled policy (AppVersion 17 set_audit_policy) lives on the model
+    # record, not in the genesis bytes: the genesis must stay byte-identical
+    # for the publisher signature and node pins. Prefer the record's policy
+    # when present; fall back to the genesis policy for profiles published
+    # with one. The byte-equality check above is unaffected (local and
+    # on-chain genesis bytes both stay original).
+    overlay = model.get('audit_policy') or model.get('AuditPolicy') or {}
+    if isinstance(overlay, dict):
+        metric = overlay.get('metric') or overlay.get('Metric') or metric
     if metric not in ('legacy-ranked-v1', 'union-interval-v1', 'rank-probability-v1', 'relative-l2-v1'):
         raise ValueError('missing or unsupported registered metric')
     equality = query('/parameters')['audit_equality']
@@ -82,7 +103,10 @@ def _derive(agent, frame, job, hold, query):
     expected_version = local['tokenizer_version']
     if not expected_version or version(agent.engine) != expected_version:
         raise ValueError('pinned tokenizer unavailable')
-    tokens = agent.engine.tokenizer(prompt, return_tensors='pt').input_ids[0].tolist()
+    tokens = agent.engine.tokenizer(
+        prompt, return_tensors='pt',
+        add_special_tokens=tokenizer_add_special_tokens(genesis.execution_profile_ver)
+    ).input_ids[0].tolist()
     if (not tokens or any(type(t) is not int or t < 0 for t in tokens)
             or len(tokens) != receipt.input_tokens or version(agent.engine) != expected_version):
         raise ValueError('request token count/version differs from receipt/profile')

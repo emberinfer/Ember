@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.8 — 2026-12-04
+
+- The v17 state-load allowlist now accepts version 17. v0.10.7 activated 16→17 cleanly on the scratch chain, but the first restart of a v17 node exited with "unsupported state version" — the allowlist in `LoadStateWithUpgrade` stopped at 16 (same defect class as the v15 fix). A v17 validator that cannot restart is a release-blocking defect; v0.10.7 was never rolled to production and is superseded by this release. Regression test loads a persisted v17 state through `LoadState` and `OpenApplication` (the validator restart path) and keeps rejecting v18.
+
 ## 0.10.7 — 2026-12-04
 
 - The chain gains a governor-only `set_audit_policy` command (AppVersion 17), so a model published without a numeric audit policy can be backfilled after the fact. The signed genesis bytes are never rewritten — the policy lives as a separate model field and is read as the effective policy by workers and auditors. A model published without a policy (gemma-4-31B) previously failed every sampled audit at the metric check; the backfilled policy (union-interval-v1, layers 0/29/59, one observe band) lets sampled orders settle instead of ending in terminal service failure. Republication remains blocked by the same-weights dedup.

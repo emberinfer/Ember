@@ -75,6 +75,30 @@ func TestModelArtifacts(t *testing.T) {
 	}
 }
 
+func TestModelArtifactsAuditPolicyPassthrough(t *testing.T) {
+	m := artifactFixture(t)
+	if a, e := VerifyModelArtifacts("ember-unbundled", m); e != nil || a.AuditPolicy != nil {
+		t.Fatalf("policy present without a backfill: %v %+v", e, a)
+	}
+	policy := &pb.NumericAuditPolicy{Metric: "union-interval-v1", Layers: []string{"0", "1"}, TopK: 16, CalibrationRef: make([]byte, 32),
+		Bands: []*pb.ToleranceBand{{ProducerEngine: "e", ProducerDevice: "cpu", ReferenceEngine: "e", ReferenceDevice: "cpu", Tolerance: 0.05, Mode: "observe"}}}
+	m.AuditPolicy = policy
+	a, e := VerifyModelArtifacts("ember-unbundled", m)
+	if e != nil || a.AuditPolicy == nil || a.AuditPolicy.Metric != "union-interval-v1" || a.AuditPolicy.TopK != 16 {
+		t.Fatalf("backfilled policy not passed through: %v %+v", e, a)
+	}
+	// The passthrough is a clone: mutating the returned policy must not
+	// touch the stored model record, and the signed bytes are unchanged.
+	a.AuditPolicy.TopK = 8
+	if m.AuditPolicy.TopK != 16 {
+		t.Fatal("returned policy shares storage with the model record")
+	}
+	if !bytes.Equal(a.Genesis, m.Publication.Genesis) || !bytes.Equal(a.Manifest, m.Publication.Manifest) {
+		t.Fatal("passthrough rewrote the signed bytes")
+	}
+	t.Log("governor-backfilled audit policy passes through; signed bytes untouched")
+}
+
 func TestArtifactClientCacheHeightAndIsolation(t *testing.T) {
 	model := artifactFixture(t)
 	var height atomic.Int64

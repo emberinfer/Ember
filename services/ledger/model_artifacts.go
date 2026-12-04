@@ -26,6 +26,12 @@ type ModelArtifacts struct {
 	Genesis, Manifest                                     []byte
 	GenesisSHA256, ProfileDigest, ManifestRoot, Publisher string
 	Height                                                int64
+	// Governor-backfilled audit policy (set_audit_policy), if the chain
+	// record carries one. The signed genesis bytes are untouched; this is
+	// the effective policy the worker applies over the embedded genesis
+	// policy. Nil when the model has no backfill (the embedded genesis
+	// policy, or its absence, stands).
+	AuditPolicy *pb.NumericAuditPolicy
 }
 
 // ArtifactClient serializes fetches and bounds its exact-byte cache to one entry.
@@ -63,6 +69,9 @@ func (c *ArtifactClient) Fetch(ctx context.Context, id string) (*ModelArtifacts,
 	clone := func(a ModelArtifacts) *ModelArtifacts {
 		a.Genesis = bytes.Clone(a.Genesis)
 		a.Manifest = bytes.Clone(a.Manifest)
+		if a.AuditPolicy != nil {
+			a.AuditPolicy = proto.Clone(a.AuditPolicy).(*pb.NumericAuditPolicy)
+		}
 		return &a
 	}
 	if height > 0 && strings.HasPrefix(c.key, prefix) {
@@ -121,6 +130,9 @@ func VerifyModelArtifacts(id string, m chain.Model) (*ModelArtifacts, error) {
 	gh := sha256.Sum256(graw)
 	mh := sha256.Sum256(mraw)
 	a := &ModelArtifacts{Genesis: bytes.Clone(graw), Manifest: bytes.Clone(mraw), GenesisSHA256: hex.EncodeToString(gh[:]), ProfileDigest: hex.EncodeToString(pd), ManifestRoot: hex.EncodeToString(root), Publisher: core.NodeID(g.Signer)}
+	if m.AuditPolicy != nil {
+		a.AuditPolicy = proto.Clone(m.AuditPolicy).(*pb.NumericAuditPolicy)
+	}
 	if g.ChainId != id || mf.ChainId != id || !bytes.Equal(root, g.ModelManifestRoot) || a.GenesisSHA256 != m.GenesisHash {
 		return nil, errors.New("artifact anchor mismatch")
 	}

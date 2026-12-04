@@ -175,3 +175,4 @@ func TestRangeNumericPolicy(t *testing.T) {
 		t.Fatal("invalid head base accepted")
 	}
 }
+

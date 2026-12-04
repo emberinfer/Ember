@@ -397,7 +397,7 @@ func (app *Application) ConfigureMembershipUpgrade(u MembershipUpgrade) error {
 		app.upgradeFromVersion = app.committed.Version
 		return nil
 	}
-	if app.committed.Version == 6 || app.committed.Version == 7 || app.committed.Version == 8 || app.committed.Version == 9 || app.committed.Version == 10 || app.committed.Version == 11 || app.committed.Version == 12 || app.committed.Version == 13 || app.committed.Version == 14 || (app.committed.Version == 15 && u.T2IV16) {
+	if app.committed.Version == 6 || app.committed.Version == 7 || app.committed.Version == 8 || app.committed.Version == 9 || app.committed.Version == 10 || app.committed.Version == 11 || app.committed.Version == 12 || app.committed.Version == 13 || app.committed.Version == 14 || app.committed.Version == 16 || (app.committed.Version == 15 && u.T2IV16) {
 		raw, _ := json.Marshal(u)
 		var cp MembershipUpgrade
 		_ = json.Unmarshal(raw, &cp)
@@ -435,6 +435,18 @@ func (app *Application) activateMembershipTrial(s *State, height int64) error {
 }
 
 func (app *Application) activateMembership(s *State, req *abci.FinalizeBlockRequest) error {
+	// v17 carries no new flag: same pattern as 14->15 (a bare version step
+	// that enables set_audit_policy). The 15->16 rung still requires T2IV16.
+	if s.Version == 16 {
+		if app.upgrade == nil || app.upgradeFromVersion != 16 || req.Height < app.upgrade.ActivationHeight {
+			return nil
+		}
+		if req.Height != app.upgrade.ActivationHeight {
+			return errors.New("v17 activation height missed")
+		}
+		s.Version = 17
+		return nil
+	}
 	if s.Version == 15 {
 		if app.upgrade == nil || app.upgradeFromVersion != 15 || !app.upgrade.T2IV16 || req.Height < app.upgrade.ActivationHeight {
 			return nil

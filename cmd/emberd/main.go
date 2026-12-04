@@ -29,7 +29,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,19 +54,6 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/proto"
 )
-
-func validatePolicyLayerBounds(policy *pb.NumericAuditPolicy, manifest *pb.ModelManifest) error {
-	if manifest.TotalLayers == 0 {
-		return nil
-	}
-	for _, layer := range policy.GetLayers() {
-		index, err := strconv.ParseUint(layer, 10, 32)
-		if err != nil || index >= uint64(manifest.TotalLayers) {
-			return fmt.Errorf("numeric policy layer %q is outside manifest with %d total layers", layer, manifest.TotalLayers)
-		}
-	}
-	return nil
-}
 
 func main() {
 	mode := "all"
@@ -378,6 +364,7 @@ func main() {
 	slashMultiplier := int64(20)
 	if *genesisFile != "" || *profileID != "" {
 		var raw, fetchedManifest []byte
+		var fetchedPolicy *pb.NumericAuditPolicy
 		var err error
 		if *profileID != "" {
 			client, e := ledger.NewArtifactClient(*chainRPC, *chainID)
@@ -391,6 +378,7 @@ func main() {
 				log.Fatal(e)
 			}
 			raw, fetchedManifest = materials.Genesis, materials.Manifest
+			fetchedPolicy = materials.AuditPolicy
 		} else {
 			raw, err = os.ReadFile(*genesisFile)
 		}
@@ -403,6 +391,18 @@ func main() {
 		}
 		if err := core.Verify(genesis); err != nil {
 			log.Fatal(err)
+		}
+		// A governor-backfilled audit policy (set_audit_policy) supersedes
+		// the policy embedded in the signed genesis bytes. GenesisBytes
+		// (the signed record) is never rewritten: only the in-memory
+		// policy used for audit job construction is overridden, so every
+		// downstream read (ValidateNumericPolicy, layer bounds, job
+		// Metric/Tolerance, policyLayers, RangeBand routing) sees the
+		// effective policy. The --genesis file path has no Model record,
+		// so there is nothing to override there.
+		if fetchedPolicy != nil {
+			log.Printf("audit policy override: metric=%s layers=%v (governor backfill, genesis policy superseded)", fetchedPolicy.GetMetric(), fetchedPolicy.GetLayers())
+			genesis.NumericAuditPolicy = fetchedPolicy
 		}
 		// MoE receipts are verified by submit_moe; numeric replay is external.
 		// The legacy verifier below only understands Qwen layer coordinates.
@@ -439,7 +439,7 @@ func main() {
 			log.Fatal("genesis manifest mismatch")
 		}
 		if !moeMode {
-			if err := validatePolicyLayerBounds(genesis.NumericAuditPolicy, manifest); err != nil {
+			if err := verifier.ValidatePolicyLayerBounds(genesis.NumericAuditPolicy, manifest); err != nil {
 				log.Fatal(err)
 			}
 		}

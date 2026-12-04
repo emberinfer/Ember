@@ -15,6 +15,7 @@ import (
 
 	core "ember/core-go"
 	pb "ember/proto"
+	"ember/services/auditpolicy"
 	"ember/services/evidence"
 	"google.golang.org/protobuf/proto"
 )
@@ -72,9 +73,16 @@ type Model struct {
 	Publication        *Publication         `json:"publication,omitempty"`
 	TokenPrices        *core.TokenPrices    `json:"token_prices,omitempty"`
 	Pricing            *RolePricing         `json:"pricing,omitempty"`
-	ID                 string               `json:"id"`
-	GenesisHash        string               `json:"genesis_hash"`
-	ProfileHash        string               `json:"profile_hash"`
+	// Governor-backfilled audit policy (set_audit_policy, AppVersion >= 17).
+	// The signed genesis bytes are never rewritten: a model published
+	// without a numeric audit policy keeps its original genesis (and its
+	// GenesisHash), and the policy lives here as a separate, chain-governed
+	// field. Workers and auditors read the effective policy — this field
+	// when set, else genesis.NumericAuditPolicy.
+	AuditPolicy *pb.NumericAuditPolicy `json:"audit_policy,omitempty"`
+	ID          string                 `json:"id"`
+	GenesisHash string                 `json:"genesis_hash"`
+	ProfileHash string                 `json:"profile_hash"`
 }
 
 type GenesisState struct {
@@ -238,43 +246,51 @@ type State struct {
 }
 
 type Action struct {
-	Kind                   string                      `json:"kind,omitempty"`
-	ImageProfile           *core.ImageProfile          `json:"image_profile,omitempty"`
-	ImageHeaders           map[string][]byte           `json:"image_headers,omitempty"`
-	ImageRequest           *ImageRequest               `json:"image_request,omitempty"`
-	ImageSubmission        *ImageSubmission            `json:"image_submission,omitempty"`
-	SpotStepCount          uint64                      `json:"spot_step_count,omitempty"`
-	CommitmentRoot         []byte                      `json:"commitment_root,omitempty"`
-	Spool                  *SpoolAttestation           `json:"spool,omitempty"`
-	ChunkRoot              []byte                      `json:"chunk_root,omitempty"`
-	ChunkBytes             int                         `json:"chunk_bytes,omitempty"`
-	ChunkTotal             int                         `json:"chunk_total,omitempty"`
-	ChunkHashes            [][]byte                    `json:"chunk_hashes,omitempty"`
-	ChunkIndex             int                         `json:"chunk_index,omitempty"`
-	ReceiptChunk           []byte                      `json:"receipt_chunk,omitempty"`
-	TensorShapes           []core.TensorShape          `json:"tensor_shapes,omitempty"`
-	DeclaredTotalParams    uint64                      `json:"declared_total_params,omitempty"`
-	DeclaredActiveParams   uint64                      `json:"declared_active_params,omitempty"`
-	DeclaredFlopsPerToken  uint64                      `json:"declared_flops_per_token,omitempty"`
-	Reason                 string                      `json:"reason,omitempty"`
-	NoAudit                bool                        `json:"no_audit,omitempty"`
-	NoExec                 bool                        `json:"no_exec,omitempty"`
-	AdjudicationCommitment string                      `json:"adjudication_commitment,omitempty"`
-	IdempotencyKey         string                      `json:"idempotency_key,omitempty"`
-	AuditSampling          *AuditSamplingParameters    `json:"audit_sampling,omitempty"`
-	Epoch                  int64                       `json:"epoch,omitempty"`
-	Subsidy                *SubsidyAction              `json:"subsidy,omitempty"`
-	ExpectedPrice          *PriceStamp                 `json:"expected_price,omitempty"`
-	SupplyDemand           *PriceParameters            `json:"supply_demand,omitempty"`
-	Validator              *Validator                  `json:"validator,omitempty"`
-	SetChange              *ValidatorSetChange         `json:"set_change,omitempty"`
-	Ready                  *ValidatorReady             `json:"ready,omitempty"`
-	Caps                   *ContributionCaps           `json:"caps,omitempty"`
-	Notice                 string                      `json:"notice,omitempty"`
-	Tier                   string                      `json:"tier,omitempty"`
-	Privacy                *PrivacyAction              `json:"privacy,omitempty"`
-	AuditComp              *AuditCompParameters        `json:"audit_comp,omitempty"`
-	AuditWork              *AuditWorkParameters        `json:"audit_work,omitempty"`
+	Kind                   string                   `json:"kind,omitempty"`
+	ImageProfile           *core.ImageProfile       `json:"image_profile,omitempty"`
+	ImageHeaders           map[string][]byte        `json:"image_headers,omitempty"`
+	ImageRequest           *ImageRequest            `json:"image_request,omitempty"`
+	ImageSubmission        *ImageSubmission         `json:"image_submission,omitempty"`
+	SpotStepCount          uint64                   `json:"spot_step_count,omitempty"`
+	CommitmentRoot         []byte                   `json:"commitment_root,omitempty"`
+	Spool                  *SpoolAttestation        `json:"spool,omitempty"`
+	ChunkRoot              []byte                   `json:"chunk_root,omitempty"`
+	ChunkBytes             int                      `json:"chunk_bytes,omitempty"`
+	ChunkTotal             int                      `json:"chunk_total,omitempty"`
+	ChunkHashes            [][]byte                 `json:"chunk_hashes,omitempty"`
+	ChunkIndex             int                      `json:"chunk_index,omitempty"`
+	ReceiptChunk           []byte                   `json:"receipt_chunk,omitempty"`
+	TensorShapes           []core.TensorShape       `json:"tensor_shapes,omitempty"`
+	DeclaredTotalParams    uint64                   `json:"declared_total_params,omitempty"`
+	DeclaredActiveParams   uint64                   `json:"declared_active_params,omitempty"`
+	DeclaredFlopsPerToken  uint64                   `json:"declared_flops_per_token,omitempty"`
+	Reason                 string                   `json:"reason,omitempty"`
+	NoAudit                bool                     `json:"no_audit,omitempty"`
+	NoExec                 bool                     `json:"no_exec,omitempty"`
+	AdjudicationCommitment string                   `json:"adjudication_commitment,omitempty"`
+	IdempotencyKey         string                   `json:"idempotency_key,omitempty"`
+	AuditSampling          *AuditSamplingParameters `json:"audit_sampling,omitempty"`
+	Epoch                  int64                    `json:"epoch,omitempty"`
+	Subsidy                *SubsidyAction           `json:"subsidy,omitempty"`
+	ExpectedPrice          *PriceStamp              `json:"expected_price,omitempty"`
+	SupplyDemand           *PriceParameters         `json:"supply_demand,omitempty"`
+	Validator              *Validator               `json:"validator,omitempty"`
+	SetChange              *ValidatorSetChange      `json:"set_change,omitempty"`
+	Ready                  *ValidatorReady          `json:"ready,omitempty"`
+	Caps                   *ContributionCaps        `json:"caps,omitempty"`
+	Notice                 string                   `json:"notice,omitempty"`
+	Tier                   string                   `json:"tier,omitempty"`
+	Privacy                *PrivacyAction           `json:"privacy,omitempty"`
+	AuditComp              *AuditCompParameters     `json:"audit_comp,omitempty"`
+	AuditWork              *AuditWorkParameters     `json:"audit_work,omitempty"`
+	// Governor-backfilled numeric audit policy (set_audit_policy). The
+	// policy is a proto message, but the action is decoded with
+	// encoding/json into the generated struct, whose json tags are the
+	// ORIGINAL proto field names (snake_case) — so the governor tx must
+	// send snake_case (producer_engine, top_k, calibration_ref, ...).
+	// protojson camelCase (producerEngine, topK) does NOT decode here:
+	// the multi-word fields are silently dropped.
+	AuditPolicy            *pb.NumericAuditPolicy      `json:"audit_policy,omitempty"`
 	AuditReceipts          []*pb.SettlementReceipt     `json:"audit_receipts,omitempty"`
 	Misjudge               *MisjudgeParameters         `json:"misjudge,omitempty"`
 	PricingCommitment      []byte                      `json:"pricing_commitment,omitempty"`
@@ -754,6 +770,46 @@ func (s *State) applyActionInternal(signer string, action Action, height int64) 
 		m := s.Models[action.ModelID]
 		cp := *action.AuditComp
 		m.AuditComp = &cp
+		s.Models[action.ModelID] = m
+	case "set_audit_policy":
+		// Governor backfill for a model published without a numeric audit
+		// policy (AppVersion >= 17). The signed genesis bytes are never
+		// rewritten — the policy is stored as a separate Model field and
+		// read as the effective policy by workers and auditors. The policy
+		// is validated against the model's own genesis (profile type) and
+		// manifest (layer bounds), exactly as publish-time validation does.
+		if s.Version < 17 {
+			return errors.New("set_audit_policy requires app version 17")
+		}
+		if !s.Governors[signer] || action.AuditPolicy == nil || s.Models[action.ModelID].ID == "" {
+			return errors.New("invalid audit policy governance")
+		}
+		// Same source rule as VerifyModelArtifacts: the Publication's
+		// genesis/manifest win; the top-level signed bytes are the legacy
+		// fallback.
+		m := s.Models[action.ModelID]
+		graw, mraw := m.Genesis, m.Manifest
+		if p := m.Publication; p != nil {
+			graw, mraw = p.Genesis, p.Manifest
+		}
+		genesis := &pb.ChainGenesis{}
+		if len(graw) == 0 || proto.Unmarshal(graw, genesis) != nil {
+			return errors.New("model genesis unavailable")
+		}
+		genesis.NumericAuditPolicy = proto.Clone(action.AuditPolicy).(*pb.NumericAuditPolicy)
+		if err := auditpolicy.ValidateNumericPolicy(genesis); err != nil {
+			return err
+		}
+		if len(mraw) > 0 {
+			manifest := &pb.ModelManifest{}
+			if err := proto.Unmarshal(mraw, manifest); err != nil {
+				return errors.New("model manifest unavailable")
+			}
+			if err := auditpolicy.ValidatePolicyLayerBounds(action.AuditPolicy, manifest); err != nil {
+				return err
+			}
+		}
+		m.AuditPolicy = proto.Clone(action.AuditPolicy).(*pb.NumericAuditPolicy)
 		s.Models[action.ModelID] = m
 	case "set_audit_work":
 		if !s.Governors[signer] || action.AuditWork == nil || !action.AuditWork.valid() {

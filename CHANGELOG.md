@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.10.6 — 2026-12-04
+
+- The llama.cpp engine tokenizes through llama.cpp's real `/tokenize` API (`{"content": ...}` returning `{"tokens": [...]}`). The inherited vLLM-shaped call (`{"prompt": ...}` expecting a `"count"` field) returned an empty list on every stock llama-server, so priced tokenization failed and no llama.cpp node could serve a quoted order. The vLLM adapter is unchanged.
+- The llama.cpp engine pins its tokenizer artifacts from the model file's parent directory, so a GGUF model file now yields a tokenizer version instead of failing closed; the auditor's `engine.tokenizer` loads from the same directory.
+- The gateway supervisor logs every JOIN routing decision (`JOIN route profile=... asserted=... default=...`), so an agent that sends no profile assertion — silently routed to the default profile and rejected with a genesis/manifest mismatch — is visible in the supervisor log instead of only in the node's retries.
 
 ## 0.10.5 — 2026-11-26
 

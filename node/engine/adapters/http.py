@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from tokenization import TokenTextDecoder
 
@@ -149,6 +150,44 @@ class HTTPCompletionEngine(EngineAdapter):
 class LlamaCppEngine(HTTPCompletionEngine):
     name, route = 'llama.cpp', '/completion'
 
+    def __init__(self, endpoint, model, api_key=None, server_version='unknown'):
+        super().__init__(endpoint, model, api_key, server_version)
+        # A GGUF model is a file, so its tokenizer artifacts live beside
+        # it; resolve the directory once so artifact_version and
+        # AutoTokenizer both see the same artifacts.
+        path = Path(model)
+        self._tokenizer_dir = str(path.parent) if path.is_file() else model
+        # Tokenizer identity for priced (v2) commitments, the same pin
+        # as the vLLM adapter. A model with no tokenizer artifacts
+        # leaves the version unset and priced tokenization fails closed.
+        self._tokenizer_version = None
+        try:
+            from tokenization import artifact_version
+            self._tokenizer_version = artifact_version(self._tokenizer_dir)
+        except Exception:
+            self._tokenizer_version = None
+        self._tokenizer = None
+
+    @property
+    def tokenizer_version(self):
+        from tokenization import artifact_version, TokenizerUnavailable
+        if self._tokenizer_version is None:
+            raise TokenizerUnavailable('tokenizer version unavailable')
+        if artifact_version(self._tokenizer_dir) != self._tokenizer_version:
+            raise TokenizerUnavailable('tokenizer artifacts changed since load')
+        return self._tokenizer_version
+
+    @property
+    def tokenizer(self):
+        # The auditor's reasoning-usage reconstruction decodes evidence
+        # tokens through engine.tokenizer; load the pinned tokenizer
+        # lazily, from the same directory as tokenizer_version.
+        if self._tokenizer is None:
+            from transformers import AutoTokenizer
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self._tokenizer_dir, local_files_only=True, trust_remote_code=False)
+        return self._tokenizer
+
     def payload(self, prompt, sampling):
         return {'prompt': prompt, 'n_predict': sampling.max_tokens,
                 'seed': sampling.seed, 'temperature': 0, 'n_probs': sampling.top_k,
@@ -158,6 +197,27 @@ class LlamaCppEngine(HTTPCompletionEngine):
         rows = [pairs([(p['id'], p['logprob']) for p in item['top_logprobs']], limit)
                 for item in data['completion_probabilities']]
         return data['content'], data['tokens'], rows
+
+    def count_input_tokens(self, prompt):
+        # llama.cpp's /tokenize takes {"content": ...} and returns
+        # {"tokens": [...]}. It ignores a "prompt" key (empty list) and
+        # never returns a "count" field, so the inherited vLLM-shaped
+        # call fails on every stock llama-server.
+        data = self._post('/tokenize', {'content': prompt}, 30)
+        ids = data.get('tokens') if isinstance(data, dict) else None
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids):
+            raise EngineProtocolError('tokenize endpoint returned no exact token IDs')
+        return len(ids)
+
+    def _forced_prompt_ids(self, prompt):
+        # Same llama.cpp /tokenize shape as count_input_tokens: the
+        # prefix is the string tokenization, exactly as the generation
+        # path presents the prompt to the server.
+        data = self._post('/tokenize', {'content': prompt}, 30)
+        ids = data.get('tokens') if isinstance(data, dict) else None
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids):
+            raise EngineProtocolError('tokenize endpoint returned no exact token IDs')
+        return ids
 
 
 class VLLMEngine(HTTPCompletionEngine):

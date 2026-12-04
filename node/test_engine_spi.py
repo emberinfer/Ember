@@ -1,16 +1,20 @@
 """Wire-contract fixtures are synthetic and never count as backend inference."""
 import json
 import math
+import os
+import tempfile
 import threading
 import time
 import unittest
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from engine import (LlamaCppEngine, VLLMEngine, MockEngine, SamplingParams,
                     UnsupportedCapability, EngineProtocolError, EngineTimeout,
                     EngineUnavailable, require_full_evidence)
 from evidence import opening, encode_step
+from tokenization import TokenizerUnavailable
 
 FIXED_CASES = [('hello', 7), ('Reply briefly: test 1', 19)]
 
@@ -151,6 +155,125 @@ class EngineSPITest(unittest.TestCase):
         self.assertTrue(expired.closed)
         with self.assertRaises(ValueError):
             engine.prefill('hello', SamplingParams(seed=2**63, top_k=1))
+
+
+@contextmanager
+def llama_tokenize_server():
+    """A stock llama.cpp /tokenize: {"content": ...} -> {"tokens": [...]};
+    a "prompt" key is ignored (empty list) and no "count" is returned."""
+    seen = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            seen.append((self.path, data))
+            if self.path == '/tokenize':
+                if 'content' in data:
+                    result = {'tokens': [37889, 29104, 528, 886, 2822, 13315, 236761]}
+                else:
+                    result = {'tokens': []}
+            else:
+                result = {'tokens': []}
+            raw = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}', seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@contextmanager
+def vllm_tokenize_server():
+    """vLLM's /tokenize: {"prompt": ...} -> {"tokens": [...], "count": N}."""
+    seen = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            seen.append((self.path, data))
+            result = {'tokens': [1, 2, 3, 4, 5], 'count': 5}
+            raw = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}', seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class LlamaCppTokenizeTest(unittest.TestCase):
+    def test_count_uses_content_key_and_token_list(self):
+        with llama_tokenize_server() as (endpoint, seen):
+            engine = LlamaCppEngine(endpoint, 'fixture-model')
+            self.assertEqual(engine.count_input_tokens('hello'), 7)
+            self.assertEqual(engine._forced_prompt_ids('hello'),
+                             [37889, 29104, 528, 886, 2822, 13315, 236761])
+            for path, body in seen:
+                self.assertEqual(path, '/tokenize')
+                self.assertIn('content', body)
+                self.assertNotIn('prompt', body)
+
+    def test_vllm_shape_unchanged(self):
+        with vllm_tokenize_server() as (endpoint, seen):
+            engine = VLLMEngine(endpoint, 'fixture-model')
+            self.assertEqual(engine.count_input_tokens('hello'), 5)
+            self.assertEqual(seen[0][1].get('prompt'), 'hello')
+
+    def test_tokenizer_dir_resolves_gguf_file_to_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, 'model.gguf')
+            open(model, 'wb').close()
+            with patch('tokenization.artifact_version', return_value='sha256:abc') as fake:
+                engine = LlamaCppEngine('http://127.0.0.1:1', model)
+                fake.assert_called_with(tmp)
+                self.assertEqual(engine.tokenizer_version, 'sha256:abc')
+
+    def test_tokenizer_version_fails_closed_without_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, 'model.gguf')
+            open(model, 'wb').close()
+            engine = LlamaCppEngine('http://127.0.0.1:1', model)
+            with self.assertRaises(TokenizerUnavailable):
+                engine.tokenizer_version
+
+    @unittest.skipUnless(__import__('importlib').util.find_spec('transformers'),
+                         'transformers not installed')
+    def test_tokenizer_version_pins_real_artifacts(self):
+        from tokenization import artifact_version
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, 'tokenizer.json'), 'w') as f:
+                json.dump({'version': '1.0', 'model': {'type': 'BPE'}}, f)
+            model = os.path.join(tmp, 'model.gguf')
+            open(model, 'wb').close()
+            engine = LlamaCppEngine('http://127.0.0.1:1', model)
+            self.assertEqual(engine.tokenizer_version, artifact_version(tmp))
 
 
 if __name__ == '__main__':

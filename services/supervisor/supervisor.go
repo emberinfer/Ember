@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -332,6 +333,7 @@ func (m *Manager) Connect(stream pb.NodeTunnel_ConnectServer) error {
 		return errors.New("invalid JOIN assertion")
 	}
 	id := m.Default
+	asserted := false
 	if len(first.Payload) > 0 {
 		var a struct {
 			ID string `json:"profile_id"`
@@ -340,7 +342,13 @@ func (m *Manager) Connect(stream pb.NodeTunnel_ConnectServer) error {
 			return errors.New("invalid JOIN assertion")
 		}
 		id = a.ID
+		asserted = true
 	}
+	// Log the routing decision: an agent that sends no assertion is
+	// silently routed to the default profile, which then rejects it
+	// with a genesis/manifest mismatch. The log line is the only
+	// record of which profile a JOIN actually landed on.
+	log.Printf("JOIN route profile=%s asserted=%v default=%s", id, asserted, m.Default)
 	worker, release, err := m.acquire(stream.Context(), id, false)
 	if err != nil {
 		return err

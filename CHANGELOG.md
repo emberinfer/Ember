@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.7 — 2026-12-04
+
+- The chain gains a governor-only `set_audit_policy` command (AppVersion 17), so a model published without a numeric audit policy can be backfilled after the fact. The signed genesis bytes are never rewritten — the policy lives as a separate model field and is read as the effective policy by workers and auditors. A model published without a policy (gemma-4-31B) previously failed every sampled audit at the metric check; the backfilled policy (union-interval-v1, layers 0/29/59, one observe band) lets sampled orders settle instead of ending in terminal service failure. Republication remains blocked by the same-weights dedup.
+- The auditor's local token count now matches the executor's server: llama.cpp tokenizes with no BOS, so a llama.cpp profile counts without special tokens, while vLLM and transformers profiles keep the default. The gemma audit previously failed the token-count check by exactly one (BOS off-by-one).
+- A transformers auditor replaying a logprobs-only executor (llama.cpp / vLLM) hooks no layers and emits logprob top-k pairs (logprob = logit minus logsumexp over the full vocabulary), so its Steps match the executor's logprobs evidence instead of failing the layer-mismatch and score-kind checks. A transformers executor keeps the policy layers and raw-logit evidence.
+
 ## 0.10.6 — 2026-12-04
 
 - The llama.cpp engine tokenizes through llama.cpp's real `/tokenize` API (`{"content": ...}` returning `{"tokens": [...]}`). The inherited vLLM-shaped call (`{"prompt": ...}` expecting a `"count"` field) returned an empty list on every stock llama-server, so priced tokenization failed and no llama.cpp node could serve a quoted order. The vLLM adapter is unchanged.
